@@ -1,7 +1,7 @@
 # Sandbox Network Architecture Decision (L1.5 vs. L2)
 
 - **Status**: Decided — Interactive server environments operate at **L1.5** (fenced filesystem, isolated PID namespace, and kernel syscall/capability lockdown with shared network). Full network namespace isolation (`--unshare-net`) is reserved for offline batch task execution.
-- **Related Documents**: [`02-environment.md`](02-environment.md) · [`08-how-it-runs.md`](08-how-it-runs.md) · [`15-sandbox.md`](15-sandbox.md)
+- **Related Documents**: [`docs/archive/02-environment.md`](archive/02-environment.md) · [`08-how-it-runs.md`](08-how-it-runs.md) · [`15-sandbox.md`](15-sandbox.md)
 
 ---
 
