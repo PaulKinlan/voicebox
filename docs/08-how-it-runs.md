@@ -33,9 +33,16 @@ In production (`npm start` or `npm run serve`), `node server.mjs` serves `public
 ```bash
 npm start          # Start server.mjs on http://127.0.0.1:8787 (npm run serve restarts it on edits)
 npm run dev        # Start Vite dev server on :5173 (proxies /api, /live, /channel to :8787); does NOT start server.mjs
+npm run doctor     # Run node server.mjs --doctor to inspect installed harnesses and host diagnostics
+npm run help       # Run node server.mjs --help for CLI options
 npm run docs:check # Verify that documentation blocks and file references match the codebase
 npm run docs:write # Regenerate live-probed documentation blocks in README.md and docs/07-architecture.md
 ```
+
+### Configuring Provider Keys
+Provider API keys (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) can be supplied via environment variables or saved at runtime without restarting the server:
+- **Browser UI (Recommended)**: Open **Settings (⚙)** in the top bar, enter the host token from the host directory's `.host-token` file, and paste your key(s). Keys are saved to the `0600` credential store (`GET` / `PUT /api/keys`); status responses never include key suffixes.
+- **First-Run Prompt**: Pressing the microphone with no key configured for the active live provider answers the `/live` connection with a fatal `error` frame (`code: "provider-key-missing"`), releases the microphone, and opens **Settings** focused on that provider's key field (`public/audio-client.js`, `public/live-voice.js`).
 
 ### Key Runtime Behaviors
 - **Real-Time UI Synchronization & Error Diagnostics (`{ type: "tool" }`, `{ type: "system_error" }`)**: When a live voice model executes a tool over `/live` (`lib/ws-server.mjs`, `lib/live-session.mjs`), the server sends a `{ type: "tool" }` frame carrying execution status, duration (`durationMs`), and structured refusal/failure diagnostics (`refused`, `why`, `error`, `stack`, and bounded `args`) to `public/live-voice.js`. If an unrecovered system error occurs, a `{ type: "system_error" }` frame conveys actionable diagnostic details to `public/fused.js`. `public/fused.js` automatically renders tool outcomes and system errors in the Activity Drawer (`#activity-log-panel`) and Session History (`#session-log`), with developer console tracing controlled by `#setting-debug-enabled`. `public/fused.js` also refreshes the file list, renders inline file chips on the conversation turn, and opens the floating File Viewer (`#reader`) when the user asks to view a file.
@@ -88,3 +95,12 @@ When a code change genuinely does not alter any behavior described by the docume
 ```bash
 git commit --amend --trailer "Docs-checked: internal refactor — no documented behavior changed"
 ```
+
+---
+
+## 5. Verification & Quality Gates
+
+- **Scoped Tests (`npm run test:changed`)**: Runs only unit and integration tests covering files modified since `origin/main` (`scripts/test-changed.mjs`).
+- **Fast Test Suite (`npm run test:unit`)**: Runs every unit file via `scripts/test-unit.mjs` (isolated files first, then file-per-child pool), followed by changed live-lane test files under a 120-second total budget. Each completed file emits a `fast-gate:` marker (`12-pre-push-gate.md`).
+- **Full Test Suite (`npm test`)**: Runs the unit suite, server integration tests, and browser CDP tests (`tests/*.mjs`). The phantom-turn browser guard in `tests/voicebox.test.mjs` verifies zero page-load turns after the real submit listener attaches, then drives one user-submitted `/api/turn` request.
+- **Acceptance Harness (`npm run accept`)**: Verifies the live served application end-to-end in headless Chromium (`tools/page-acceptance.mjs`).
