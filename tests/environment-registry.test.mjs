@@ -148,14 +148,63 @@ test("declaring the same environment twice keeps ONE row and hands back the exis
   const after = await listEnvs();
   assert.equal(after.environments.filter((e) => e.label === "Worker Alpha").length, 2, "same name, two hosts, two rows");
 
-  // The identity is STRUCTURED (review, mrr7): no field value can smuggle a boundary — an origin
-  // that begins with the kind word must not collide with a longer label.
-  const smuggleA = await addEnv({ label: "Worker Alpha", kind: "server", origin: "serverhttp://h:1" });
-  const smuggleB = await addEnv({ label: "Worker Alphaserver", kind: "server", origin: "http://h:1" });
+  // The identity is STRUCTURED (review, mrr7): no field value can smuggle a boundary — a label
+  // carrying delimiter characters must not collide with another valid row.
+  const smuggleA = await addEnv({ label: "Worker|Alpha", kind: "server", origin: "http://h:1" });
+  const smuggleB = await addEnv({ label: "Worker", kind: "server", origin: "http://alpha:1" });
+  assert.equal(smuggleA.status, 200);
+  assert.equal(smuggleB.status, 200);
   assert.notEqual(smuggleA.body.environment.key, smuggleB.body.environment?.key, "distinct rows must not share a key");
   const final = await listEnvs();
-  assert.ok(final.environments.some((e) => e.origin === "serverhttp://h:1"), "the smuggled-origin row survived the write");
+  assert.ok(final.environments.some((e) => e.label === "Worker|Alpha" && e.origin === "http://h:1"), "the first row survived the write");
   assert.ok(final.environments.some((e) => e.key === smuggleB.body.environment.key), "the second row's key survived the write — the old delimiter-join identity silently dropped it (review, mrr7)");
+  writeFileSync(file, JSON.stringify({ environments: [] }));
+});
+
+test("server environment origins must be bare http(s) origins without credentials, paths, or unspecified hosts (#21)", async () => {
+  const file = path.join(scratch, "workspace", "environments.json");
+  writeFileSync(file, JSON.stringify({ environments: [] }));
+
+  for (const badOrigin of [
+    "serverhttp://h:1",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "ftp://127.0.0.1:21",
+    "http://user:pass@127.0.0.1:9",
+    "http://127.0.0.1:9/extra/path",
+    "http://127.0.0.1:9?query=1",
+    "http://127.0.0.1:9#frag",
+    "http://0.0.0.0:9",
+    "http://[::]:9",
+    "http://127.0.0.1:0",
+  ]) {
+    const res = await addEnv({ label: "bad origin", kind: "server", origin: badOrigin });
+    assert.equal(res.status, 400, `expected '${badOrigin}' to be refused, got ${res.status}`);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.refused, "bad-request");
+  }
+
+  // Trailing slash is normalized to bare origin.
+  const trailing = await addEnv({ label: "trailing slash", kind: "server", origin: "http://127.0.0.1:9/" });
+  assert.equal(trailing.status, 200);
+  assert.equal(trailing.body.environment.origin, "http://127.0.0.1:9");
+
+  // Defense-in-depth: a hand-edited registry entry with an invalid origin is refused before host fetch.
+  writeFileSync(file, JSON.stringify({
+    environments: [{
+      key: "env_tampered",
+      label: "tampered",
+      kind: "server",
+      origin: "file:///etc/passwd",
+      reach: "ambient",
+      declaredAt: new Date().toISOString(),
+    }],
+  }));
+  const listed = await listEnvs();
+  const tampered = listed.environments.find((e) => e.key === "env_tampered");
+  assert.ok(tampered);
+  assert.equal(tampered.reachable, false);
+  assert.equal(tampered.refused, "invalid-environment-origin");
   writeFileSync(file, JSON.stringify({ environments: [] }));
 });
 

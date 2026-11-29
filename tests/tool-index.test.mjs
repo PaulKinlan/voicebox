@@ -155,12 +155,20 @@ test("runSystemCommand timeout kills the shell's background descendants", async 
 
 test("runSystemCommand answers at the deadline even if a descendant escapes the process group", async () => {
   const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "vb-tool-escaped-")));
+  const launcher = path.join(scratch, "escape-group.cjs");
   let escapedPid;
   try {
-    // setsid moves the child to another group; it still inherits the command's pipes.
+    // A detached child calls setsid(2) to move to another process group while still inheriting the command's pipes.
+    writeFileSync(
+      launcher,
+      `const { spawn } = require("node:child_process");\n` +
+      `const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { detached: true, stdio: "inherit" });\n` +
+      `console.log(child.pid);\n` +
+      `setTimeout(() => {}, 10000);\n`,
+    );
     const started = Date.now();
     const result = await runSystemCommand(scratch, {
-      command: `setsid ${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 10000)" & echo $!; wait`,
+      command: `${JSON.stringify(process.execPath)} ${JSON.stringify(launcher)}`,
       timeoutMs: 300,
     });
     const elapsed = Date.now() - started;
@@ -170,6 +178,7 @@ test("runSystemCommand answers at the deadline even if a descendant escapes the 
     assert.ok(elapsed < 2000, `a descendant held the pipes open for ${elapsed}ms`);
   } finally {
     if (escapedPid) {
+      try { process.kill(-escapedPid, "SIGKILL"); } catch { /* already exited */ }
       try { process.kill(escapedPid, "SIGKILL"); } catch { /* already exited */ }
     }
     rmSync(scratch, { recursive: true, force: true });

@@ -60,6 +60,7 @@ import {
   listUnreadable,
   parseEnvironment,
   unreachable,
+  validateEnvironmentOrigin,
 } from "./core/environment.ts";
 import * as extensions from "./lib/extensions.mjs";
 import { gitEnv } from "./tools/tree-dirt.mjs";
@@ -698,6 +699,13 @@ async function resolveEnvironment(envKey) {
   if (!env) {
     return { ok: false, refused: "unknown-environment", why: `no environment with key '${envKey}' is in the registry — declare it (the "+" button) before calling it` };
   }
+  if (env.origin) {
+    const checked = validateEnvironmentOrigin(env.origin);
+    if (!checked.ok) {
+      return { ok: false, refused: "invalid-environment-origin", why: checked.why };
+    }
+    return { ok: true, label: env.label, origin: checked.origin };
+  }
   return { ok: true, label: env.label, origin: env.origin };
 }
 
@@ -854,14 +862,18 @@ async function environmentsWithStatus() {
     if (env.kind !== "server" || !env.origin) {
       return { ...declared, reachable: null, refused: null, why: "the browser environment is always present" };
     }
+    const originCheck = validateEnvironmentOrigin(env.origin);
+    if (!originCheck.ok) {
+      return { ...declared, reachable: false, refused: "invalid-environment-origin", why: originCheck.why };
+    }
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 2500);
-      const answer = await fetch(`${env.origin}/api/health`, { signal: controller.signal }).finally(() => clearTimeout(timer));
-      const no = unreachable(env.label, env.origin);
+      const answer = await fetch(`${originCheck.origin}/api/health`, { signal: controller.signal }).finally(() => clearTimeout(timer));
+      const no = unreachable(env.label, originCheck.origin);
       return { ...declared, reachable: answer.ok, refused: answer.ok ? null : no.refused, why: answer.ok ? null : no.why };
     } catch {
-      const no = unreachable(env.label, env.origin);
+      const no = unreachable(env.label, originCheck.origin);
       return { ...declared, reachable: false, refused: no.refused, why: no.why };
     }
   }));

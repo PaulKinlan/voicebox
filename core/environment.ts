@@ -87,6 +87,83 @@ export function unreachable(label: string, origin: string): { ok: false; refused
 
 // ── descriptor construction and validation ──────────────────────────────────
 
+export type OriginCheckResult =
+  | { ok: true; origin: string }
+  | { ok: false; refused: string; why: string };
+
+/**
+ * Validate a server environment origin before storing or fetching it (#21).
+ *
+ * Accepts only bare `http:` or `https:` origins with no embedded credentials,
+ * no path (beyond an optional trailing `/`), no query, no fragment, and no
+ * unspecified bind host (`0.0.0.0`, `[::]`) or port `0`. Returns the
+ * canonical WHATWG `url.origin` (trailing slash stripped, scheme/host lowered).
+ */
+export function validateEnvironmentOrigin(raw: unknown): OriginCheckResult {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: "a server environment needs an origin — where the page reaches it",
+    };
+  }
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: `environment origin '${trimmed}' must not contain a query string or fragment`,
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: `environment origin '${trimmed}' is not a valid http(s) origin URL`,
+    };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: `environment origin '${trimmed}' must use http: or https: (got '${parsed.protocol}')`,
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: "environment origin must not embed credentials (username or password)",
+    };
+  }
+  if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: `environment origin '${trimmed}' must be a bare origin (scheme, host, optional port) with no path`,
+    };
+  }
+  if (parsed.port === "0") {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: `environment origin '${trimmed}' cannot use port 0`,
+    };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === "0.0.0.0" || host === "[::]" || host === "::") {
+    return {
+      ok: false,
+      refused: "bad-request",
+      why: `environment origin '${trimmed}' uses an unspecified bind address rather than a reachable host`,
+    };
+  }
+  return { ok: true, origin: parsed.origin };
+}
+
 export type EnvParseResult =
   | { ok: true; value: Omit<EnvironmentDescriptor, "declaredAt"> }
   | { ok: false; refused: string; why: string };
@@ -104,16 +181,18 @@ export function parseEnvironment(raw: unknown): EnvParseResult {
   const label = typeof o.label === "string" ? o.label.trim() : "";
   if (!label) return { ok: false, refused: "bad-request", why: "an environment needs a label — the name the list shows" };
   let origin = typeof o.origin === "string" ? o.origin.trim() : "";
-  if (o.kind === "server" && !origin) {
-    return { ok: false, refused: "bad-request", why: "a server environment needs an origin — where the page reaches it" };
+  if (o.kind !== "browser" && o.kind !== "server" && o.kind !== "fence") {
+    return { ok: false, refused: "unknown-environment-kind", why: `'${String(o.kind)}' is not an environment kind (browser, server, fence)` };
+  }
+  if (o.kind === "server") {
+    const checked = validateEnvironmentOrigin(origin);
+    if (!checked.ok) return checked;
+    origin = checked.origin;
   }
   if (o.kind === "fence") {
     // A fence is BOOTED by the host and given its origin after boot; asking the caller for one would
     // be asking for a value that is always discarded. No origin is required — the boot assigns it.
     origin = "booted-by-host";
-  }
-  if (o.kind !== "browser" && o.kind !== "server" && o.kind !== "fence") {
-    return { ok: false, refused: "unknown-environment-kind", why: `'${String(o.kind)}' is not an environment kind (browser, server, fence)` };
   }
   return {
     ok: true,
