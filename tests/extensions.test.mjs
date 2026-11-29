@@ -852,3 +852,36 @@ test("n0n: re-admitting a changed descriptor updates the registry — the networ
   const bogus = await bogusResp.json();
   assert.equal(bogus.refused, "params-unknown-tool");
 });
+
+test("http-get refuses cloud metadata, non-http schemes, and credentialed URLs even when host-listed (#22)", async () => {
+  await postJson("/api/extensions/proposals", {
+    descriptor: {
+      id: "egresscheck", name: "Egress Check", description: "checks http-get egress bounds",
+      source: "model", runsIn: "host",
+      capabilities: ["network"], bounds: { hosts: ["127.0.0.1", "169.254.169.254", "0.0.0.0"], maxRequests: 10 },
+      tools: [{ name: "egresscheck", description: "GET url", primitive: "http-get", params: {} }],
+    },
+  });
+  const r = await admitAsHost("egresscheck");
+  assert.equal(r.decision, "admitted");
+
+  const meta = await turn("run the tool egresscheck http://169.254.169.254/latest/meta-data/");
+  assert.equal(meta.result?.ok, false);
+  assert.equal(meta.result?.refused, "private-address-not-allowed");
+
+  const unspec = await turn("run the tool egresscheck http://0.0.0.0:1/");
+  assert.equal(unspec.result?.ok, false);
+  assert.equal(unspec.result?.refused, "private-address-not-allowed");
+
+  const badScheme = await turn("run the tool egresscheck file:///etc/hosts");
+  assert.equal(badScheme.result?.ok, false);
+  assert.equal(badScheme.result?.refused, "scheme-not-allowed");
+
+  const creds = await turn(`run the tool egresscheck http://user:pass@127.0.0.1:${PROBE_PORT}/api/health`);
+  assert.equal(creds.result?.ok, false);
+  assert.equal(creds.result?.refused, "credentials-not-allowed");
+
+  // Positive control: explicit declared loopback still succeeds.
+  const ok = await turn(`run the tool egresscheck http://127.0.0.1:${PROBE_PORT}/api/health`);
+  assert.equal(ok.result?.ok, true, `expected explicit 127.0.0.1 to succeed: ${JSON.stringify(ok.result)}`);
+});

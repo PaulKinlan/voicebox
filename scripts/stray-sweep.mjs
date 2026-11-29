@@ -15,8 +15,82 @@
 // server someone started by hand an hour ago is not swept by a gate run that began a minute ago), and never itself or its
 // ancestors. It is not the fleet-wide janitor: `scripts/reap-stale-servers.mjs` reaps by age across every worktree and is
 // the right tool for "nobody is looking"; this is the right tool for "the run that owns these is over".
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
+
+/** Use BSD/macOS `ps`/`lsof` fallback only when the default `/proc` is absent (never overriding a test's fake procRoot). */
+function usePsFallback(procRoot) {
+  return procRoot === "/proc" && !existsSync(procRoot);
+}
+
+function canonicalPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function psStartMsOf(pid) {
+  const numeric = Number(pid);
+  if (!Number.isSafeInteger(numeric) || numeric <= 0) return null;
+  try {
+    const out = execFileSync("ps", ["-p", String(numeric), "-o", "lstart="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C" },
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) return null;
+    const ms = Date.parse(out);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+function psListProcesses() {
+  try {
+    const out = execFileSync("ps", ["-ax", "-ww", "-o", "pid=,ppid=,command="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const rows = [];
+    for (const line of out.split("\n")) {
+      const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+      if (!m) continue;
+      rows.push({ pid: Number(m[1]), ppid: Number(m[2]), cmdline: m[3].trim() });
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function psReadCwd(pid) {
+  const out = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  for (const line of out.split("\n")) {
+    if (line.startsWith("n") && line.length > 1) return line.slice(1);
+  }
+  throw new Error("no cwd");
+}
+
+function psHasPinnedEnv(pid) {
+  try {
+    const out = execFileSync("ps", ["eww", "-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C" },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return /(?:^|\s)VOICEBOX_PINNED=1(?:\s|$)/.test(out);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The cmdlines a test fixture produces. Chrome's helper and test binaries are named for what they are.
@@ -64,6 +138,9 @@ export function readClock({ procRoot = "/proc", now = () => Date.now() } = {}) {
  * `/proc/uptime`. Returns null when the process is gone or the fields are unreadable — never a guess.
  */
 export function startMsOf(pid, { procRoot = "/proc", clock = null } = {}) {
+  if (usePsFallback(procRoot)) {
+    return psStartMsOf(pid);
+  }
   try {
     const stat = readFileSync(path.join(procRoot, String(pid), "stat"), "utf8");
     // The comm field is parenthesised and may contain spaces, so count from the LAST ')'.
@@ -94,10 +171,14 @@ export function startMsOf(pid, { procRoot = "/proc", clock = null } = {}) {
  * hand and wants it kept is not fighting both janitors with different rules.
  */
 export function isPinned(pid, { root, procRoot = "/proc" } = {}) {
-  try {
-    if (readFileSync(path.join(procRoot, String(pid), "environ"), "utf8").split("\0").includes("VOICEBOX_PINNED=1")) return true;
-  } catch {
-    /* the environ is unreadable for another user's process: not pinned by this rule */
+  if (usePsFallback(procRoot)) {
+    if (psHasPinnedEnv(pid)) return true;
+  } else {
+    try {
+      if (readFileSync(path.join(procRoot, String(pid), "environ"), "utf8").split("\0").includes("VOICEBOX_PINNED=1")) return true;
+    } catch {
+      /* the environ is unreadable for another user's process: not pinned by this rule */
+    }
   }
   try {
     return existsSync(path.join(root, ".pinned-server"));
@@ -122,35 +203,50 @@ export function strayChildren({
   // A TEST seam only: a whole clock reading ({wallMs, uptimeSec}) from readClock()'s shape, so a fixed clock
   // cannot be half-injected (voicebox-beads-6p4u). Production passes nothing and each pid's pair is read together.
   clock = null,
-  readCwd = (pid) => readlinkSync(path.join(procRoot, String(pid), "cwd")),
+  readCwd = null,
 } = {}) {
   if (!root) throw new Error("strayChildren: root is required — a sweep with no worktree would be a box-wide kill");
   const wanted = path.resolve(root);
+  const wantedCanonical = canonicalPath(wanted);
   const skip = new Set(exclude.map(Number).filter(Number.isFinite));
-  let pids;
-  try {
-    pids = readdirSync(procRoot).filter((name) => /^\d+$/.test(name));
-  } catch {
-    return [];
-  }
-  const found = [];
-  for (const name of pids) {
-    const pid = Number(name);
-    if (skip.has(pid)) continue;
-    let cmdline;
+  const psMode = usePsFallback(procRoot);
+  const resolveCwd = readCwd ?? (psMode ? psReadCwd : (pid) => readlinkSync(path.join(procRoot, String(pid), "cwd")));
+
+  let candidates;
+  if (psMode) {
+    candidates = psListProcesses();
+  } else {
+    let pids;
     try {
-      cmdline = readFileSync(path.join(procRoot, name, "cmdline"), "utf8").replace(/\0/g, " ").trim();
+      pids = readdirSync(procRoot).filter((name) => /^\d+$/.test(name));
     } catch {
-      continue;
+      return [];
     }
+    candidates = [];
+    for (const name of pids) {
+      const pid = Number(name);
+      if (skip.has(pid)) continue;
+      let cmdline;
+      try {
+        cmdline = readFileSync(path.join(procRoot, name, "cmdline"), "utf8").replace(/\0/g, " ").trim();
+      } catch {
+        continue;
+      }
+      candidates.push({ pid, cmdline });
+    }
+  }
+
+  const found = [];
+  for (const { pid, cmdline } of candidates) {
+    if (skip.has(pid)) continue;
     if (!cmdline || !shapes.some((shape) => shape.test(cmdline))) continue;
     let cwd;
     try {
-      cwd = readCwd(pid);
+      cwd = resolveCwd(pid);
     } catch {
       continue; // gone, or not ours to read
     }
-    if (path.resolve(cwd) !== wanted) continue;
+    if (canonicalPath(cwd) !== wantedCanonical) continue;
     if (isPinned(pid, { root: wanted, procRoot })) continue;
     // FAIL CLOSED. The start time is one of the three facts that make a process ours to kill; if it cannot be read we
     // cannot prove the process started during this run, and an unreadable /proc is not a licence to kill a server that
@@ -221,13 +317,23 @@ export function sweepPreviousFixtures({
 /** `strayChildren` + `killStrays`, with this process and its ancestors always excluded. */
 export function sweepStrays({ root, since = 0, until = Number.POSITIVE_INFINITY, procRoot = "/proc", ...rest } = {}) {
   const ancestors = [];
-  for (let pid = process.pid; pid > 1; ) {
-    ancestors.push(pid);
-    try {
-      const stat = readFileSync(path.join(procRoot, String(pid), "stat"), "utf8");
-      pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]); // field 4: ppid
-    } catch {
-      break;
+  if (usePsFallback(procRoot)) {
+    const ppidByPid = new Map(psListProcesses().map((p) => [p.pid, p.ppid]));
+    const seen = new Set();
+    for (let pid = process.pid; pid > 1 && !seen.has(pid); ) {
+      seen.add(pid);
+      ancestors.push(pid);
+      pid = ppidByPid.get(pid) ?? 0;
+    }
+  } else {
+    for (let pid = process.pid; pid > 1; ) {
+      ancestors.push(pid);
+      try {
+        const stat = readFileSync(path.join(procRoot, String(pid), "stat"), "utf8");
+        pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]); // field 4: ppid
+      } catch {
+        break;
+      }
     }
   }
   const victims = strayChildren({ root, since, until, exclude: ancestors, procRoot, ...rest });
