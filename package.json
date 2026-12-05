@@ -26,7 +26,7 @@
     "help": "node server.mjs --help"
   },
   "devDependencies": {
-    "vite": "^7.3.7",
+    "vite": "^8.4.0",
     "wabt": "^1.0.39"
   }
 }
